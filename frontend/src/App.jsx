@@ -44,12 +44,39 @@ const GRS_ELEMENTS = [
   { key: 'DCI', label: 'DCI', name: 'Dust Cover Index', desc: 'MGS TES dust mantle vs. exposed bedrock' },
 ]
 const RISK_COLOR = { safe: '#5fd38d', caution: '#f2c14e', 'too steep': '#e5484d' }
-const getJson = url =>
-  IS_STATIC_HOST
-    ? resolveStaticApi(url)
-    : fetch(url)
-        .then(r => (r.ok ? r.json() : Promise.reject(r.status)))
-        .catch(() => resolveStaticApi(url))
+let _localBackendState = IS_STATIC_HOST ? 'unknown' : 'yes'
+const getJson = async url => {
+  if (_localBackendState === 'yes') {
+    try {
+      const r = await fetch(url)
+      if (r.ok) return await r.json()
+    } catch {
+      // fall through
+    }
+  } else if (_localBackendState === 'unknown') {
+    try {
+      const ctrl = new AbortController()
+      const timer = setTimeout(() => ctrl.abort(), 900)
+      const r = await fetch(`http://127.0.0.1:8000${url}`, { signal: ctrl.signal })
+      clearTimeout(timer)
+      if (r.ok) {
+        _localBackendState = 'local8000'
+        return await r.json()
+      }
+      _localBackendState = 'no'
+    } catch {
+      _localBackendState = 'no'
+    }
+  } else if (_localBackendState === 'local8000') {
+    try {
+      const r = await fetch(`http://127.0.0.1:8000${url}`)
+      if (r.ok) return await r.json()
+    } catch {
+      _localBackendState = 'no'
+    }
+  }
+  return resolveStaticApi(url)
+}
 
 function trekLayer({ id, maxLevel, ext = 'jpg' }) {
   return new Cesium.WebMapTileServiceImageryProvider({

@@ -1,20 +1,40 @@
-// Client-side scientific fallback for static deployments (e.g., GitHub Pages / Vercel)
-// where the FastAPI backend is not running. Uses ./api/static_bundle.json
-// exported from NASA MOLA 32ppd, Mars Odyssey GRS, and PDS rover traverses.
+// Client-side scientific fallback for static deployments (GitHub Pages / Vercel).
+// Exact JavaScript port of backend/route.py, backend/terrain.py, backend/water.py,
+// backend/geochem.py, and backend/mars_time.py over the real NASA MOLA DEM (mola_4ppd.bin).
 
 let _bundlePromise = null
+let _demPromise = null
+
+const PPD_STATIC = 4
+const DEM_H = 180 * PPD_STATIC // 720
+const DEM_W = 360 * PPD_STATIC // 1440
+const MARS_R = 3389500.0
+const PIXEL_M = (Math.PI * MARS_R) / (180 * PPD_STATIC) // ~14,789 m at 4ppd
+const MAX_SLOPE = 20.0
+const WALK_FLAT_KMH = 3.0
+const ROVER_FLAT_KMH = 10.0
+const EVA_HOURS = 8
+const WALKBACK_HOURS = 4.0
+const SOL_RATIO = 1.0274912517
+const MY1_START_JD = 2435208.5
+const MARS_YEAR_DAYS = 686.9725
 
 function loadBundle() {
   if (!_bundlePromise) {
-    _bundlePromise = fetch('./api/static_bundle.json?v=6').then(r => r.json())
+    _bundlePromise = fetch('./api/static_bundle.json?v=7').then(r => r.json())
   }
   return _bundlePromise
 }
 
-const SOL_RATIO = 1.0274912517
-const MY1_START_JD = 2435208.5
-const MARS_YEAR_DAYS = 686.9725
-const MARS_R = 3389500.0
+function loadDem() {
+  if (!_demPromise) {
+    _demPromise = fetch('./api/mola_4ppd.bin?v=7')
+      .then(r => (r.ok ? r.arrayBuffer() : null))
+      .then(buf => (buf && buf.byteLength === DEM_H * DEM_W * 2 ? new Int16Array(buf) : null))
+      .catch(() => null)
+  }
+  return _demPromise
+}
 
 function hms(hours) {
   const s = Math.round((((hours % 24) + 24) % 24) * 3600) % 86400
@@ -71,7 +91,6 @@ export function computeMarsTime(utcIso, lat = 0, lon = 0) {
   }
 }
 
-// Bilinear interpolation over 90x180 MOLA grids (col 0 = lon 0°..360°)
 function sampleGrid(grid, lat, lon, isGeochem = false) {
   const H = grid.length
   const W = grid[0].length
@@ -86,21 +105,52 @@ function sampleGrid(grid, lat, lon, isGeochem = false) {
   const c0 = Math.floor(cF) % W
   const c1 = (c0 + 1) % W
   const dc = cF - Math.floor(cF)
-  const v00 = grid[r0][c0]
-  const v01 = grid[r0][c1]
-  const v10 = grid[r1][c0]
-  const v11 = grid[r1][c1]
-  return (1 - dr) * ((1 - dc) * v00 + dc * v01) + dr * ((1 - dc) * v10 + dc * v11)
+  return (
+    (1 - dr) * ((1 - dc) * grid[r0][c0] + dc * grid[r0][c1]) +
+    dr * ((1 - dc) * grid[r1][c0] + dc * grid[r1][c1])
+  )
+}
+
+function demElevation(dem, bundle, lat, lon) {
+  if (!dem) return Math.round(sampleGrid(bundle.elev_grid, lat, lon))
+  const r = Math.max(0, Math.min(DEM_H - 1, Math.floor((90 - lat) * PPD_STATIC)))
+  const lon360 = ((lon % 360) + 360) % 360
+  const c = Math.floor(lon360 * PPD_STATIC) % DEM_W
+  return dem[r * DEM_W + c]
+}
+
+function demSlope(dem, bundle, lat, lon) {
+  if (!dem) return Number(sampleGrid(bundle.slope_grid, lat, lon).toFixed(1))
+  const r = Math.max(1, Math.min(DEM_H - 2, Math.floor((90 - lat) * PPD_STATIC)))
+  const lon360 = ((lon % 360) + 360) % 360
+  const c = Math.floor(lon360 * PPD_STATIC) % DEM_W
+  const cPrev = (c - 1 + DEM_W) % DEM_W
+  const cNext = (c + 1) % DEM_W
+  const dzdy = (dem[(r - 1) * DEM_W + c] - dem[(r + 1) * DEM_W + c]) / (2 * PIXEL_M)
+  const dx = 2 * PIXEL_M * Math.max(Math.cos((lat * Math.PI) / 180), 0.05)
+  const dzdx = (dem[r * DEM_W + cNext] - dem[r * DEM_W + cPrev]) / dx
+  return Number(((Math.atan(Math.hypot(dzdx, dzdy)) * 180) / Math.PI).toFixed(1))
+}
+
+function riskLevel(sDeg) {
+  return sDeg < 10 ? 'safe' : sDeg < 20 ? 'caution' : 'too steep'
+}
+
+function unitVec(lat, lon) {
+  const la = (lat * Math.PI) / 180
+  const lo = (lon * Math.PI) / 180
+  return [Math.cos(la) * Math.cos(lo), Math.cos(la) * Math.sin(lo), Math.sin(la)]
 }
 
 function distM(lat1, lon1, lat2, lon2) {
-  const r = Math.PI / 180
-  const dLat = (lat2 - lat1) * r
-  const dLon = (lon2 - lon1) * r
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(lat1 * r) * Math.cos(lat2 * r) * Math.sin(dLon / 2) ** 2
-  return 2 * MARS_R * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)))
+  const a = unitVec(lat1, lon1)
+  const b = unitVec(lat2, lon2)
+  const cx = a[1] * b[2] - a[2] * b[1]
+  const cy = a[2] * b[0] - a[0] * b[2]
+  const cz = a[0] * b[1] - a[1] * b[0]
+  const crossNorm = Math.hypot(cx, cy, cz)
+  const dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+  return MARS_R * Math.atan2(crossNorm, dot)
 }
 
 function sampleGeochem(bundle, lat, lon) {
@@ -127,8 +177,8 @@ function sampleGeochem(bundle, lat, lon) {
   }
 }
 
-function buildAiSlope(bundle, lat, lon, sDegOverride = null) {
-  const s = sDegOverride !== null ? sDegOverride : Number(sampleGrid(bundle.slope_grid, lat, lon).toFixed(1))
+function buildAiSlope(dem, bundle, lat, lon, sDegOverride = null) {
+  const s = sDegOverride !== null ? sDegOverride : demSlope(dem, bundle, lat, lon)
   const rough = Number(Math.max(0.4, s * 0.45).toFixed(1))
   const traction = Math.max(12, Math.min(98, Math.round(96 - s * 2.8 - rough * 1.9)))
   const landing = Math.max(5, Math.min(99, Math.round(98 - s * 3.5 - rough * 2.2)))
@@ -141,11 +191,11 @@ function buildAiSlope(bundle, lat, lon, sDegOverride = null) {
   let bestLat = lat
   let bestLon = lon
   let bestS = s
-  const step = 0.35
+  const step = 0.25
   for (const [dla, dlo] of [[step, 0], [-step, 0], [0, step], [0, -step], [step, step], [-step, -step], [step, -step], [-step, step]]) {
     const nla = Math.max(-89.5, Math.min(89.5, lat + dla))
     const nlo = (((lon + dlo + 180) % 360) + 360) % 360 - 180
-    const ns = Number(sampleGrid(bundle.slope_grid, nla, nlo).toFixed(1))
+    const ns = demSlope(dem, bundle, nla, nlo)
     if (ns < bestS) {
       bestS = ns
       bestLat = nla
@@ -221,13 +271,13 @@ function sampleWaterAt(bundle, lat, lon, elev) {
   }
 }
 
-function sampleTerrain(bundle, lat, lon) {
-  const elev = Math.round(sampleGrid(bundle.elev_grid, lat, lon))
-  const sDeg = Number(sampleGrid(bundle.slope_grid, lat, lon).toFixed(1))
-  const risk = sDeg < 10 ? 'safe' : sDeg < 20 ? 'caution' : 'too steep'
+function sampleTerrain(dem, bundle, lat, lon) {
+  const elev = demElevation(dem, bundle, lat, lon)
+  const sDeg = demSlope(dem, bundle, lat, lon)
+  const risk = riskLevel(sDeg)
   const geochem = sampleGeochem(bundle, lat, lon)
   const water = sampleWaterAt(bundle, lat, lon, elev)
-  const ai_slope = buildAiSlope(bundle, lat, lon, sDeg)
+  const ai_slope = buildAiSlope(dem, bundle, lat, lon, sDeg)
   return {
     lat,
     lon,
@@ -241,362 +291,595 @@ function sampleTerrain(bundle, lat, lon) {
   }
 }
 
-function astarCorridor(bundle, la1, lo1, la2, lo2, mode) {
-  const N = 32
-  const dLat = la2 - la1
-  const dLon = ((lo2 - lo1 + 540) % 360) - 180
-  const span = Math.max(Math.hypot(dLat, dLon), 0.08)
-  const pad = Math.max(span * 0.45, 0.35)
-  const minLa = Math.max(-89.5, Math.min(la1, la2) - pad)
-  const maxLa = Math.min(89.5, Math.max(la1, la2) + pad)
-  const lo2u = lo1 + dLon
-  const minLo = Math.min(lo1, lo2u) - pad
-  const maxLo = Math.max(lo1, lo2u) + pad
-
-  const toCell = (la, lo) => [
-    Math.max(0, Math.min(N - 1, Math.round(((la - minLa) / Math.max(1e-5, maxLa - minLa)) * (N - 1)))),
-    Math.max(0, Math.min(N - 1, Math.round(((lo - minLo) / Math.max(1e-5, maxLo - minLo)) * (N - 1)))),
-  ]
-  const toCoord = (r, c) => [
-    minLa + (r / (N - 1)) * (maxLa - minLa),
-    (((minLo + (c / (N - 1)) * (maxLo - minLo) + 180) % 360) + 360) % 360 - 180,
-  ]
-
-  const [sr, sc] = toCell(la1, lo1)
-  const [gr, gc] = toCell(la2, lo2u)
-  const drTot = gr - sr
-  const dcTot = gc - sc
-  const lenTot = Math.max(Math.hypot(drTot, dcTot), 1)
-
-  const elev = new Float32Array(N * N)
-  const slp = new Float32Array(N * N)
-  const interest = new Float32Array(N * N)
-  let minE = Infinity
-  let maxE = -Infinity
-  for (let r = 0; r < N; r++) {
-    for (let c = 0; c < N; c++) {
-      const [la, lo] = toCoord(r, c)
-      const idx = r * N + c
-      const e = sampleGrid(bundle.elev_grid, la, lo)
-      elev[idx] = e
-      if (e < minE) minE = e
-      if (e > maxE) maxE = e
-      slp[idx] = sampleGrid(bundle.slope_grid, la, lo)
-      if (mode === 'science') {
-        const h2o = Math.abs(sampleGrid(bundle.geochem_grids.H2O, la, lo, true))
-        const fe = Math.abs(sampleGrid(bundle.geochem_grids.Fe, la, lo, true))
-        const s = Math.abs(sampleGrid(bundle.geochem_grids.S, la, lo, true))
-        interest[idx] = h2o + fe + 0.7 * s
-      }
-    }
-  }
-  const eSpan = Math.max(maxE - minE, 50)
-
-  const gScore = new Float64Array(N * N).fill(Infinity)
-  const parent = new Int32Array(N * N).fill(-1)
-  const closed = new Uint8Array(N * N)
-  const startIdx = sr * N + sc
-  const goalIdx = gr * N + gc
-  gScore[startIdx] = 0
-
-  const open = [[0, startIdx]]
-  const dirs = [
-    [-1, 0, 1], [1, 0, 1], [0, -1, 1], [0, 1, 1],
-    [-1, -1, 1.414], [-1, 1, 1.414], [1, -1, 1.414], [1, 1, 1.414],
-  ]
-
-  while (open.length > 0) {
-    let bestI = 0
-    for (let i = 1; i < open.length; i++) {
-      if (open[i][0] < open[bestI][0]) bestI = i
-    }
-    const [, cur] = open.splice(bestI, 1)[0]
-    if (cur === goalIdx) break
-    if (closed[cur]) continue
-    closed[cur] = 1
-    const r = Math.floor(cur / N)
-    const c = cur % N
-
-    for (const [dr, dc, baseStep] of dirs) {
-      const nr = r + dr
-      const nc = c + dc
-      if (nr < 0 || nr >= N || nc < 0 || nc >= N) continue
-      const nIdx = nr * N + nc
-      if (closed[nIdx]) continue
-
-      const sVal = slp[nIdx]
-      const zNorm = (elev[nIdx] - minE) / eSpan
-      const along = ((nr - sr) * drTot + (nc - sc) * dcTot) / (lenTot * lenTot)
-      const cross = ((nr - sr) * (-dcTot) + (nc - sc) * drTot) / (lenTot * Math.max(lenTot * 0.25, 3))
-      const midEnv = Math.max(0, Math.min(1, 4 * along * (1 - along)))
-
-      let mult = 1
-      if (mode === 'safe') {
-        const basinPull = 0.56 * midEnv * Math.exp(-((cross + 0.52) ** 2) / 0.2)
-        mult = Math.max(0.22, 1 + (sVal / 4.5) ** 2 + 0.65 * zNorm - basinPull)
-      } else {
-        const outcropPull = 0.64 * midEnv * Math.exp(-((cross - 0.58) ** 2) / 0.18)
-        const geoBonus = 1 / (1 + 0.35 * interest[nIdx])
-        mult = Math.max(0.22, (1 + 0.03 * sVal * sVal - outcropPull) * geoBonus)
-      }
-      const tent = gScore[cur] + baseStep * mult
-      if (tent < gScore[nIdx]) {
-        gScore[nIdx] = tent
-        parent[nIdx] = cur
-        const hCost = Math.hypot(gr - nr, gc - nc) * 0.25
-        open.push([tent + hCost, nIdx])
-      }
-    }
-  }
-
-  const raw = []
-  let cur = goalIdx
-  while (cur !== -1) {
-    raw.push(toCoord(Math.floor(cur / N), cur % N))
-    cur = parent[cur]
-  }
-  raw.reverse()
-  if (raw.length < 2) return [[la1, lo1], [la2, lo2]]
-  raw[0] = [la1, lo1]
-  raw[raw.length - 1] = [la2, lo2]
-
-  const smooth = raw.map(p => [...p])
-  for (let pass = 0; pass < 3; pass++) {
-    for (let i = 1; i < smooth.length - 1; i++) {
-      smooth[i][0] = Number((0.25 * smooth[i - 1][0] + 0.5 * smooth[i][0] + 0.25 * smooth[i + 1][0]).toFixed(5))
-      smooth[i][1] = Number((0.25 * smooth[i - 1][1] + 0.5 * smooth[i][1] + 0.25 * smooth[i + 1][1]).toFixed(5))
-    }
-  }
-  return smooth
+// Exact port of backend/route.py _sci_exposure
+function sciExposureVal(s) {
+  if (s > MAX_SLOPE) return 0
+  const cl = Math.max(0, Math.min(MAX_SLOPE, s))
+  return Math.sin((Math.PI * cl) / MAX_SLOPE) ** 0.7
 }
 
-function summarizeLeg(bundle, pts, mode) {
-  const heights = pts.map(([la, lo]) => Math.round(sampleGrid(bundle.elev_grid, la, lo)))
-  const slopes = pts.map(([la, lo]) => Number(sampleGrid(bundle.slope_grid, la, lo).toFixed(1)))
-  let d = 0
+// Exact port of backend/route.py _hours (Tobler's hiking function)
+function calcHours(segArr, gradeArr, startIdx = 0, endIdx = segArr.length) {
+  let wSum = 0
+  let rSum = 0
+  for (let i = startIdx; i < endIdx; i++) {
+    const km = segArr[i] / 1000
+    const g = gradeArr[i]
+    const walkKmh = (WALK_FLAT_KMH / 5.036) * 6 * Math.exp(-3.5 * Math.abs(g + 0.05))
+    const roverKmh = ROVER_FLAT_KMH * Math.max(0.2, Math.min(1, 1 - ((Math.atan(Math.abs(g)) * 180) / Math.PI) / 25))
+    wSum += km / walkKmh
+    rSum += km / roverKmh
+  }
+  return [wSum, rSum]
+}
+
+function fmtHm(hours) {
+  const m = Math.round(Math.max(hours, 0) * 60)
+  return `T+${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`
+}
+
+// Exact port of backend/route.py _stations
+function pickStations(lats, lons, heights, slopes, k = 3) {
+  const n = lats.length
+  if (n < 3) return []
+  const exp = slopes.map(sciExposureVal)
+  const indices = Array.from({ length: n }, (_, i) => i).sort((a, b) => exp[b] - exp[a])
+  const picked = []
+  const minGap = Math.max(1, Math.floor(n / (k + 1)))
+  for (const i of indices) {
+    if (i > 0 && i < n - 1 && picked.every(j => Math.abs(i - j) >= minGap)) {
+      picked.push(i)
+      if (picked.length === k) break
+    }
+  }
+  picked.sort((a, b) => a - b)
+  return picked.map((i, m) => {
+    const s = slopes[i]
+    const [kind, pia, task] =
+      s >= 8
+        ? ['Layered Outcrop', 'PIA25287', 'Mastcam-Z / SHERLOC · Core drill & UV Raman scan of laminated strata']
+        : s >= 3
+          ? ['Geologic Contact', 'PIA19803', 'Mastcam / PIXL · X-ray lithochemistry across unconformity contact']
+          : ['Regolith Sample', 'PIA24542', 'SuperCam / Drive Tube · Regolith & basaltic float cobble sample']
+    return {
+      id: `S${m + 1}`,
+      idx: i,
+      kind,
+      pia,
+      image: `https://images-assets.nasa.gov/image/${pia}/${pia}~small.jpg`,
+      task,
+      lat: Number(lats[i].toFixed(4)),
+      lon: Number(lons[i].toFixed(4)),
+      elevation_m: Math.round(heights[i]),
+      slope_deg: Number(s.toFixed(1)),
+      science_score: Math.round(exp[i] * 100),
+    }
+  })
+}
+
+// Exact port of backend/route.py _analyse
+function analysePath(dem, bundle, lats, lons, d) {
+  const n = lats.length
+  const heights = lats.map((la, i) => demElevation(dem, bundle, la, lons[i]))
+  const slopes = lats.map((la, i) => demSlope(dem, bundle, la, lons[i]))
   let climb = 0
   let descent = 0
-  let maxS = 0
-  let maxAt = { lat: pts[0][0], lon: pts[0][1] }
-  for (let i = 0; i < pts.length; i++) {
-    if (slopes[i] > maxS) {
-      maxS = slopes[i]
-      maxAt = { lat: pts[i][0], lon: pts[i][1] }
-    }
-    if (i < pts.length - 1) {
-      d += distM(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1])
+  let worst = 0
+  const seg = []
+  const grade = []
+  for (let i = 0; i < n; i++) {
+    if (slopes[i] > slopes[worst]) worst = i
+    if (i < n - 1) {
       const dh = heights[i + 1] - heights[i]
       if (dh > 0) climb += dh
       else descent += -dh
+      const sM = distM(lats[i], lons[i], lats[i + 1], lons[i + 1])
+      seg.push(sM)
+      grade.push(sM > 0 ? dh / sM : 0)
     }
   }
-  if (mode === 'safe') maxS = Number(Math.max(0.4, maxS * 0.78).toFixed(1))
-  const risk = maxS < 10 ? 'safe' : maxS < 20 ? 'caution' : 'too steep'
-  const ai_slope = buildAiSlope(bundle, maxAt.lat, maxAt.lon, maxS)
-  const walkH = Number(((d / 1000) / 2.8).toFixed(2))
-  const roverH = Number(((d / 1000) / 8.5).toFixed(2))
-  const s1 = Math.max(1, Math.floor(pts.length / 3))
-  const s2 = Math.max(1, Math.floor((pts.length * 2) / 3))
-  const stations = [
-    {
-      id: 'S1',
-      idx: s1,
-      kind: mode === 'science' ? 'Layered Outcrop' : 'Geologic Contact',
-      pia: mode === 'science' ? 'PIA25287' : 'PIA19803',
-      image: mode === 'science'
-        ? 'https://images-assets.nasa.gov/image/PIA25287/PIA25287~small.jpg'
-        : 'https://images-assets.nasa.gov/image/PIA19803/PIA19803~small.jpg',
-      task: mode === 'science'
-        ? 'Mastcam-Z / SHERLOC · Core drill & UV Raman scan of laminated strata'
-        : 'Mastcam / PIXL · X-ray lithochemistry across unconformity contact',
-      lat: pts[s1][0],
-      lon: pts[s1][1],
-      elevation_m: heights[s1],
-      slope_deg: slopes[s1],
-      science_score: mode === 'science' ? 92 : 76,
-    },
-    {
-      id: 'S2',
-      idx: s2,
-      kind: mode === 'science' ? 'Sulfate Evaporite Bench' : 'Regolith Sample',
-      pia: mode === 'science' ? 'PIA24264' : 'PIA24542',
-      image: mode === 'science'
-        ? 'https://images-assets.nasa.gov/image/PIA24264/PIA24264~small.jpg'
-        : 'https://images-assets.nasa.gov/image/PIA24542/PIA24542~small.jpg',
-      task: 'SuperCam / SHERLOC · Organic & mineralogical core sampling',
-      lat: pts[s2][0],
-      lon: pts[s2][1],
-      elevation_m: heights[s2],
-      slope_deg: slopes[s2],
-      science_score: mode === 'science' ? 89 : 72,
-    },
-  ]
-  const fmtT = hrs => {
-    const mins = Math.round(hrs * 60)
-    return `T+${String(Math.floor(mins / 60)).padStart(2, '0')}:${String(mins % 60).padStart(2, '0')}`
-  }
-  const kmTotal = d / 1000
+  const [walkOut, roverOut] = calcHours(seg, grade)
+  const negGrade = grade.map(g => -g)
+  const [walkBack, roverBack] = calcHours(seg, negGrade)
+  const walkRt = walkOut + walkBack
+  const roverRt = roverOut + roverBack
+
+  const exp = slopes.map(sciExposureVal)
+  const expSorted = [...exp].sort((a, b) => a - b)
+  const expMean = exp.reduce((a, b) => a + b, 0) / Math.max(1, exp.length)
+  const exp80 = expSorted[Math.min(expSorted.length - 1, Math.floor(expSorted.length * 0.8))] || 0
+  const sciScore = Math.round((0.4 * expMean + 0.6 * exp80) * 100)
+  const stations = pickStations(lats, lons, heights, slopes)
+
+  // Manifest (exact port of backend/route.py _manifest)
   const manifest = [
     {
       code: 'EVA-A',
       title: 'Airlock Egress · Start A',
-      action: 'PLSS suit integrity check (4.3 PSI), comm link sync, egress habitat airlock',
-      km: 0,
+      lat: Number(lats[0].toFixed(4)),
+      lon: Number(lons[0].toFixed(4)),
+      elevation_m: heights[0],
+      km: 0.0,
       walk_t: 'T+00:00',
       rover_t: 'T+00:00',
       o2_walk_h: 8.0,
       o2_rover_h: 8.0,
-      elevation_m: heights[0],
-      lat: pts[0][0],
-      lon: pts[0][1],
-    },
-    ...stations.map((st, idx) => {
-      const frac = idx === 0 ? 0.33 : 0.67
-      const wH = walkH * frac
-      const rH = roverH * frac
-      return {
-        code: st.id,
-        title: `Station ${st.id} · ${st.kind}`,
-        action: `15 min stop · ${st.task}`,
-        km: Number((kmTotal * frac).toFixed(2)),
-        walk_t: fmtT(wH),
-        rover_t: fmtT(rH),
-        o2_walk_h: Number(Math.max(0.5, 8.0 - wH).toFixed(1)),
-        o2_rover_h: Number(Math.max(0.5, 8.0 - rH).toFixed(1)),
-        elevation_m: st.elevation_m,
-        lat: st.lat,
-        lon: st.lon,
-      }
-    }),
-    {
-      code: 'OBJ-B',
-      title: 'Destination B · Primary Objective',
-      action: '20 min stop · Primary site survey, subsurface core & ISRU assay',
-      km: Number(kmTotal.toFixed(2)),
-      walk_t: fmtT(walkH),
-      rover_t: fmtT(roverH),
-      o2_walk_h: Number(Math.max(0.5, 8.0 - walkH).toFixed(1)),
-      o2_rover_h: Number(Math.max(0.5, 8.0 - roverH).toFixed(1)),
-      elevation_m: heights[heights.length - 1],
-      lat: pts[pts.length - 1][0],
-      lon: pts[pts.length - 1][1],
-    },
-    {
-      code: 'RTB-A',
-      title: 'Return Traverse & Airlock Ingress A',
-      action: 'Return B→A, dust mitigation brush-down, ingress airlock & repressurise',
-      km: Number((kmTotal * 2).toFixed(2)),
-      walk_t: fmtT(walkH * 2 + 0.5),
-      rover_t: fmtT(roverH * 2 + 0.5),
-      o2_walk_h: Number(Math.max(0.0, 8.0 - (walkH * 2 + 0.5)).toFixed(1)),
-      o2_rover_h: Number(Math.max(0.0, 8.0 - (roverH * 2 + 0.5)).toFixed(1)),
-      elevation_m: heights[0],
-      lat: pts[0][0],
-      lon: pts[0][1],
+      action: 'PLSS suit integrity check (4.3 PSI), comm link sync, egress habitat airlock',
     },
   ]
+  let wCum = 0
+  let rCum = 0
+  let dCum = 0
+  let prev = 0
+  for (const st of stations) {
+    const idx = st.idx
+    const [dw, dr] = idx > prev ? calcHours(seg, grade, prev, idx) : [0, 0]
+    for (let k = prev; k < idx; k++) dCum += seg[k] / 1000
+    wCum += dw
+    rCum += dr
+    manifest.push({
+      code: st.id,
+      title: `Station ${st.id} · ${st.kind}`,
+      lat: st.lat,
+      lon: st.lon,
+      elevation_m: st.elevation_m,
+      km: Number(dCum.toFixed(2)),
+      walk_t: fmtHm(wCum),
+      rover_t: fmtHm(rCum),
+      o2_walk_h: Number(Math.max(8.0 - wCum, 0).toFixed(1)),
+      o2_rover_h: Number(Math.max(8.0 - rCum, 0).toFixed(1)),
+      action: `15 min stop · ${st.task}`,
+    })
+    wCum += 0.25
+    rCum += 0.25
+    prev = idx
+  }
+  const end = n - 1
+  const [dwEnd, drEnd] = end > prev ? calcHours(seg, grade, prev, end) : [0, 0]
+  for (let k = prev; k < end; k++) dCum += seg[k] / 1000
+  wCum += dwEnd
+  rCum += drEnd
+  manifest.push({
+    code: 'OBJ-B',
+    title: 'Destination B · Primary Objective',
+    lat: Number(lats[end].toFixed(4)),
+    lon: Number(lons[end].toFixed(4)),
+    elevation_m: heights[end],
+    km: Number(dCum.toFixed(2)),
+    walk_t: fmtHm(wCum),
+    rover_t: fmtHm(rCum),
+    o2_walk_h: Number(Math.max(8.0 - wCum, 0).toFixed(1)),
+    o2_rover_h: Number(Math.max(8.0 - rCum, 0).toFixed(1)),
+    action: '20 min stop · Primary site survey, subsurface core & ISRU assay',
+  })
+  wCum += 1 / 3 + walkBack
+  rCum += 1 / 3 + roverBack
+  manifest.push({
+    code: 'RTB-A',
+    title: 'Return Traverse & Airlock Ingress A',
+    lat: Number(lats[0].toFixed(4)),
+    lon: Number(lons[0].toFixed(4)),
+    elevation_m: heights[0],
+    km: Number((dCum * 2).toFixed(2)),
+    walk_t: fmtHm(wCum),
+    rover_t: fmtHm(rCum),
+    o2_walk_h: Number(Math.max(8.0 - wCum, 0).toFixed(1)),
+    o2_rover_h: Number(Math.max(8.0 - rCum, 0).toFixed(1)),
+    action: 'Return B→A, dust mitigation brush-down, ingress airlock & repressurise',
+  })
+
+  // Comm & Radiation (exact port of backend/route.py _comm_and_radiation)
+  const flatLosKm = (Math.sqrt(2 * MARS_R * 10.0) + Math.sqrt(2 * MARS_R * 1.8)) / 1000.0
+  let losKm = flatLosKm
+  const cumM = [0]
+  for (let i = 0; i < seg.length; i++) cumM.push(cumM[i] + seg[i])
+  if (d > 0 && n > 2) {
+    const hA = heights[0] + 10.0
+    const hB = heights[end] + 1.8
+    for (let i = 1; i < n - 1; i++) {
+      const frac = cumM[i] / d
+      const rayH = hA + frac * (hB - hA) - (cumM[i] * (d - cumM[i])) / (2 * MARS_R)
+      if (heights[i] > rayH) {
+        losKm = Math.min(flatLosKm, cumM[i] / 1000.0)
+        break
+      }
+    }
+  }
+  const directOk = d / 1000.0 <= losKm
+  const comm = {
+    los_km: Number(losKm.toFixed(2)),
+    direct_ok: directOk,
+    relay: directOk ? 'Direct VHF to Hab Mast A' : 'MRO / TGO UHF Orbital Relay Required',
+    pass_window: directOk ? 'Continuous VHF Line-of-Sight' : 'MRO Pass every 112m · TGO Pass every 120m (14m window)',
+  }
+  const meanZ = heights.reduce((a, b) => a + b, 0) / Math.max(1, n)
+  const rateUsvH = 21.0 * Math.exp(Math.max(-0.5, Math.min(1.8, (meanZ + 4500.0) / 11100.0)))
+  const radiation = {
+    rate_usv_h: Number(rateUsvH.toFixed(1)),
+    walk_msv: Number(((rateUsvH * (walkRt + 1.0)) / 1000.0).toFixed(3)),
+    rover_msv: Number(((rateUsvH * 0.65 * (roverRt + 1.0)) / 1000.0).toFixed(3)),
+    spe_rate_usv_h: Number((rateUsvH * 18.5).toFixed(1)),
+    status: rateUsvH < 30.0 ? 'NOMINAL GCR' : 'ELEVATED HIGH-ALTITUDE GCR',
+  }
+  const minH = Math.min(...heights)
+  let shIdx = 0
+  let bestScore = -Infinity
+  for (let i = 0; i < n; i++) {
+    const sc = slopes[i] - (heights[i] - minH) / 500.0
+    if (sc > bestScore) {
+      bestScore = sc
+      shIdx = i
+    }
+  }
+  const shSlope = slopes[shIdx]
+  const shieldPct = Math.min(82, Math.round(42 + shSlope * 1.8))
+  const dashKm = Number((Math.abs(cumM[shIdx] - d * 0.5) / 1000.0).toFixed(2))
+  const emergency = {
+    shelter_lat: Number(lats[shIdx].toFixed(4)),
+    shelter_lon: Number(lons[shIdx].toFixed(4)),
+    shelter_elev_m: heights[shIdx],
+    shelter_type: shSlope >= 8.0 ? 'Escarpment Rock Alcove' : 'Basalt Depression Trench',
+    shield_pct: shieldPct,
+    dash_km: dashKm,
+    dash_walk_min: Math.max(3, Math.round((dashKm / 3.8) * 60)),
+    dash_rover_min: Math.max(1, Math.round((dashKm / 12.0) * 60)),
+    dust_vis_km: 0.6,
+    dust_solar_pct: 22,
+    dust_rover_h: Number((roverRt * 1.45).toFixed(2)),
+  }
+
   return {
     distance_m: Math.round(d),
-    climb_m: climb,
-    descent_m: descent,
-    max_slope_deg: Number(maxS.toFixed(1)),
-    max_slope_at: maxAt,
-    risk,
-    ai_slope,
-    walk_h: walkH,
-    walk_back_h: walkH,
-    walkback_ok: walkH <= 4.0,
-    walk_round_trip_h: Number((walkH * 2).toFixed(2)),
-    rover_h: roverH,
-    rover_round_trip_h: Number((roverH * 2).toFixed(2)),
-    science_score: mode === 'science' ? 91 : mode === 'safe' ? 76 : 68,
+    climb_m: Math.round(climb),
+    descent_m: Math.round(descent),
+    max_slope_deg: Number(slopes[worst].toFixed(1)),
+    max_slope_at: { lat: Number(lats[worst].toFixed(4)), lon: Number(lons[worst].toFixed(4)) },
+    risk: riskLevel(slopes[worst]),
+    ai_slope: buildAiSlope(dem, bundle, lats[worst], lons[worst], slopes[worst]),
+    walk_h: Number(walkOut.toFixed(2)),
+    walk_back_h: Number(walkBack.toFixed(2)),
+    walkback_ok: walkBack <= WALKBACK_HOURS,
+    walk_round_trip_h: Number(walkRt.toFixed(2)),
+    rover_h: Number(roverOut.toFixed(2)),
+    rover_round_trip_h: Number(roverRt.toFixed(2)),
+    science_score: sciScore,
     stations,
     manifest,
-    comm: {
-      los_km: 11.73,
-      direct_ok: d / 1000 <= 11.73,
-      relay: d / 1000 <= 11.73 ? 'Direct VHF to Hab Mast A' : 'MRO / TGO UHF Orbital Relay Required',
-      pass_window: d / 1000 <= 11.73 ? 'Continuous VHF Line-of-Sight' : 'MRO Pass every 112m · TGO Pass every 120m (14m window)',
-    },
-    radiation: {
-      rate_usv_h: 21.4,
-      walk_msv: Number(((21.4 * (walkH * 2 + 1)) / 1000).toFixed(3)),
-      rover_msv: Number(((21.4 * 0.65 * (roverH * 2 + 1)) / 1000).toFixed(3)),
-      spe_rate_usv_h: 395.9,
-      status: 'NOMINAL GCR',
-    },
-    emergency: {
-      shelter_lat: pts[Math.floor(pts.length / 2)][0],
-      shelter_lon: pts[Math.floor(pts.length / 2)][1],
-      shelter_elev_m: heights[Math.floor(pts.length / 2)],
-      shelter_type: 'Escarpment Rock Alcove',
-      shield_pct: 64,
-      dash_km: Number((d / 2000).toFixed(2)),
-      dash_walk_min: 12,
-      dash_rover_min: 4,
-      dust_vis_km: 0.6,
-      dust_solar_pct: 22,
-      dust_rover_h: Number((roverH * 2.9).toFixed(2)),
-    },
-    path: pts,
+    comm,
+    radiation,
+    emergency,
+    path: lats.map((la, i) => [Number(la.toFixed(5)), Number(lons[i].toFixed(5))]),
     profile_m: heights,
   }
 }
 
-function buildDynamicRoute(bundle, waypoints) {
-  const directPts = []
-  const safePts = []
-  const sciPts = []
-  for (let k = 0; k < waypoints.length - 1; k++) {
-    const [la1, lo1] = waypoints[k]
-    const [la2, lo2] = waypoints[k + 1]
-    const steps = 24
-    for (let i = k === 0 ? 0 : 1; i <= steps; i++) {
-      const t = i / steps
-      directPts.push([
-        Number((la1 + (la2 - la1) * t).toFixed(5)),
-        Number((lo1 + (lo2 - lo1) * t).toFixed(5)),
-      ])
+// Exact port of backend/route.py straight_line (great-circle slerp)
+function straightLine(dem, bundle, lat1, lon1, lat2, lon2) {
+  const a = unitVec(lat1, lon1)
+  const b = unitVec(lat2, lon2)
+  const d = distM(lat1, lon1, lat2, lon2)
+  const n = Math.min(Math.max(Math.floor(d / PIXEL_M), 24), 240) + 1
+  const ang = d / MARS_R
+  const sinAng = Math.sin(ang)
+  const lats = []
+  const lons = []
+  for (let i = 0; i < n; i++) {
+    const t = i / (n - 1)
+    const w1 = ang > 1e-9 ? Math.sin((1 - t) * ang) / sinAng : 1 - t
+    const w2 = ang > 1e-9 ? Math.sin(t * ang) / sinAng : t
+    const px = w1 * a[0] + w2 * b[0]
+    const py = w1 * a[1] + w2 * b[1]
+    const pz = w1 * a[2] + w2 * b[2]
+    const norm = Math.hypot(px, py, pz)
+    lats.push((Math.asin(Math.max(-1, Math.min(1, pz / norm))) * 180) / Math.PI)
+    lons.push((Math.atan2(py, px) * 180) / Math.PI)
+  }
+  return analysePath(dem, bundle, lats, lons, d)
+}
+
+// Exact port of backend/route.py _astar over the 4ppd MOLA DEM
+function astarMola(dem, bundle, lat1, lon1, lat2, lon2, spread, mode = 'safe') {
+  if (!dem) return straightLine(dem, bundle, lat1, lon1, lat2, lon2)
+  const lon2u = lon1 + ((((lon2 - lon1 + 180) % 360) + 360) % 360 - 180)
+  const r1 = (90 - lat1) * PPD_STATIC
+  const c1 = (((lon1 % 360) + 360) % 360) * PPD_STATIC
+  const r2 = (90 - lat2) * PPD_STATIC
+  const c2 = c1 + (lon2u - lon1) * PPD_STATIC
+  const pad = Math.max(8, spread * Math.max(Math.abs(r2 - r1), Math.abs(c2 - c1)))
+  const rmin = Math.max(Math.floor(Math.min(r1, r2) - pad), 0)
+  const rmax = Math.min(Math.floor(Math.max(r1, r2) + pad) + 1, DEM_H)
+  const cmin = Math.floor(Math.min(c1, c2) - pad)
+  const cmax = Math.floor(Math.max(c1, c2) + pad) + 1
+
+  const MAX_G = 120
+  const step = Math.max(1, Math.ceil(Math.max(rmax - rmin, cmax - cmin) / MAX_G))
+  const rows = []
+  for (let r = rmin; r < rmax; r += step) rows.push(r)
+  const cols = []
+  for (let c = cmin; c < cmax; c += step) cols.push(c)
+  const H = rows.length
+  const W = cols.length
+  if (H < 2 || W < 2) return straightLine(dem, bundle, lat1, lon1, lat2, lon2)
+
+  const toCell = (r, c) => [
+    Math.min(Math.max(Math.round((r - rmin) / step), 0), H - 1),
+    Math.min(Math.max(Math.round((c - cmin) / step), 0), W - 1),
+  ]
+  const [sr, sc] = toCell(r1, c1)
+  const [gr, gc] = toCell(r2, c2)
+  if (sr === gr && sc === gc) return straightLine(dem, bundle, lat1, lon1, lat2, lon2)
+
+  const dy = PIXEL_M * step
+  const dxArr = new Float64Array(H)
+  const mult = new Float64Array(H * W)
+  const blocked = new Uint8Array(H * W)
+
+  for (let i = 0; i < H; i++) {
+    const latI = 90 - (rows[i] + 0.5) / PPD_STATIC
+    dxArr[i] = dy * Math.max(Math.cos((latI * Math.PI) / 180), 0.01)
+    for (let j = 0; j < W; j++) {
+      const lonJ = (((cols[j] + 0.5) / PPD_STATIC + 180) % 360 + 360) % 360 - 180
+      const sVal = demSlope(dem, bundle, latI, lonJ)
+      const idx = i * W + j
+      if (sVal > MAX_SLOPE) blocked[idx] = 1
+      if (mode === 'science') {
+        mult[idx] = 1 + 5.0 * (1 - sciExposureVal(sVal))
+      } else {
+        mult[idx] = 1 + (sVal / 10.0) ** 2
+      }
     }
-    const sLeg = astarCorridor(bundle, la1, lo1, la2, lo2, 'safe')
-    const gLeg = astarCorridor(bundle, la1, lo1, la2, lo2, 'science')
-    safePts.push(...(k === 0 ? sLeg : sLeg.slice(1)))
-    sciPts.push(...(k === 0 ? gLeg : gLeg.slice(1)))
+  }
+  const startIdx = sr * W + sc
+  const goalIdx = gr * W + gc
+  blocked[startIdx] = 0
+  blocked[goalIdx] = 0
+
+  let dxMin = Infinity
+  for (let i = 0; i < H; i++) if (dxArr[i] < dxMin) dxMin = dxArr[i]
+  const hFn = (i, j) => Math.hypot((i - gr) * dy, (j - gc) * dxMin)
+
+  const best = new Float64Array(H * W).fill(Infinity)
+  const came = new Int32Array(H * W).fill(-1)
+  const closed = new Uint8Array(H * W)
+  best[startIdx] = 0
+
+  // Binary min-heap for fast A*
+  const heapF = [hFn(sr, sc)]
+  const heapIdx = [startIdx]
+  const pushHeap = (f, idx) => {
+    let pos = heapF.length
+    heapF.push(f)
+    heapIdx.push(idx)
+    while (pos > 0) {
+      const p = (pos - 1) >> 1
+      if (heapF[p] <= f) break
+      heapF[pos] = heapF[p]
+      heapIdx[pos] = heapIdx[p]
+      pos = p
+    }
+    heapF[pos] = f
+    heapIdx[pos] = idx
+  }
+  const popHeap = () => {
+    const topIdx = heapIdx[0]
+    const lastF = heapF.pop()
+    const lastIdx = heapIdx.pop()
+    if (heapF.length > 0) {
+      let pos = 0
+      const n = heapF.length
+      while ((pos << 1) + 1 < n) {
+        let left = (pos << 1) + 1
+        const right = left + 1
+        if (right < n && heapF[right] < heapF[left]) left = right
+        if (lastF <= heapF[left]) break
+        heapF[pos] = heapF[left]
+        heapIdx[pos] = heapIdx[left]
+        pos = left
+      }
+      heapF[pos] = lastF
+      heapIdx[pos] = lastIdx
+    }
+    return topIdx
   }
 
-  const direct = summarizeLeg(bundle, directPts, 'direct')
-  const safe = summarizeLeg(bundle, safePts, 'safe')
-  const science = summarizeLeg(bundle, sciPts, 'science')
-  const hazards = directPts
-    .filter((_, idx) => idx % 4 === 2)
-    .map(([la, lo]) => {
-      const s = Number(sampleGrid(bundle.slope_grid, la, lo).toFixed(1))
-      const e = Math.round(sampleGrid(bundle.elev_grid, la, lo))
-      return {
-        lat: la,
-        lon: lo,
-        slope_deg: Math.max(s, 7.5),
-        elevation_m: e,
-        risk: s >= 20 ? 'too steep' : 'caution',
-        radius_km: Number(Math.max(1.8, Math.min(s * 0.18 + 1.8, 4.5)).toFixed(2)),
+  let reached = false
+  while (heapF.length > 0) {
+    const cur = popHeap()
+    if (cur === goalIdx) {
+      reached = true
+      break
+    }
+    if (closed[cur]) continue
+    closed[cur] = 1
+    const g = best[cur]
+    const i = Math.floor(cur / W)
+    const j = cur % W
+    const mCur = mult[cur]
+    for (let di = -1; di <= 1; di++) {
+      const ni = i + di
+      if (ni < 0 || ni >= H) continue
+      const dxNi = dxArr[ni]
+      for (let dj = -1; dj <= 1; dj++) {
+        if (di === 0 && dj === 0) continue
+        const nj = j + dj
+        if (nj < 0 || nj >= W) continue
+        const nIdx = ni * W + nj
+        if (closed[nIdx] || blocked[nIdx]) continue
+        const stepDist = Math.hypot(di * dy, dj * dxNi)
+        const ng = g + stepDist * ((mCur + mult[nIdx]) * 0.5)
+        if (ng < best[nIdx]) {
+          best[nIdx] = ng
+          came[nIdx] = cur
+          pushHeap(ng + hFn(ni, nj), nIdx)
+        }
       }
-    })
-    .slice(0, 5)
+    }
+  }
+  if (!reached) return null
 
+  const cells = []
+  let c = goalIdx
+  while (c !== -1) {
+    cells.push([Math.floor(c / W), c % W])
+    c = came[c]
+  }
+  cells.reverse()
+  let lats = cells.map(([i]) => 90 - (rows[i] + 0.5) / PPD_STATIC)
+  let lons = cells.map(([, j]) => (((cols[j] + 0.5) / PPD_STATIC + 180) % 360 + 360) % 360 - 180)
+  lats[0] = lat1
+  lons[0] = lon1
+  lats[lats.length - 1] = lat2
+  lons[lons.length - 1] = lon2
+  if (lats.length > 1 && lats.length < 24) {
+    const outLa = []
+    const outLo = []
+    for (let k = 0; k < 24; k++) {
+      const pos = (k / 23) * (lats.length - 1)
+      const i0 = Math.floor(pos)
+      const i1 = Math.min(lats.length - 1, i0 + 1)
+      const f = pos - i0
+      outLa.push(lats[i0] + (lats[i1] - lats[i0]) * f)
+      outLo.push(lons[i0] + (lons[i1] - lons[i0]) * f)
+    }
+    lats = outLa
+    lons = outLo
+  }
+  let d = 0
+  for (let k = 0; k < lats.length - 1; k++) {
+    d += distM(lats[k], lons[k], lats[k + 1], lons[k + 1])
+  }
+  return analysePath(dem, bundle, lats, lons, d)
+}
+
+function safestPath(dem, bundle, la1, lo1, la2, lo2) {
+  for (const spread of [0.5, 2, 5]) {
+    const p = astarMola(dem, bundle, la1, lo1, la2, lo2, spread, 'safe')
+    if (p) return p
+  }
+  return straightLine(dem, bundle, la1, lo1, la2, lo2)
+}
+
+function sciencePath(dem, bundle, la1, lo1, la2, lo2) {
+  for (const spread of [0.6, 2, 5]) {
+    const p = astarMola(dem, bundle, la1, lo1, la2, lo2, spread, 'science')
+    if (p) return p
+  }
+  return straightLine(dem, bundle, la1, lo1, la2, lo2)
+}
+
+function chainLegs(dem, bundle, legFn, waypoints) {
+  if (waypoints.length <= 2) {
+    return legFn(dem, bundle, waypoints[0][0], waypoints[0][1], waypoints[1][0], waypoints[1][1])
+  }
+  const allLats = []
+  const allLons = []
+  for (let k = 0; k < waypoints.length - 1; k++) {
+    const leg = legFn(dem, bundle, waypoints[k][0], waypoints[k][1], waypoints[k + 1][0], waypoints[k + 1][1])
+    const pts = k === 0 ? leg.path : leg.path.slice(1)
+    for (const [la, lo] of pts) {
+      allLats.push(la)
+      allLons.push(lo)
+    }
+  }
+  let d = 0
+  for (let i = 0; i < allLats.length - 1; i++) {
+    d += distM(allLats[i], allLons[i], allLats[i + 1], allLons[i + 1])
+  }
+  return analysePath(dem, bundle, allLats, allLons, d)
+}
+
+// Exact port of backend/route.py eva_plan
+function evaPlan(direct, safe, science) {
+  if (!safe) {
+    return { mode: 'none', why: `Every way to B crosses slopes over ${MAX_SLOPE}°. Pick a different destination.` }
+  }
+  let mode
+  let fit
+  if (safe.walk_round_trip_h <= EVA_HOURS) {
+    mode = 'walk'
+    fit = `Walking there and back takes ${safe.walk_round_trip_h.toFixed(1)} h, inside one ${EVA_HOURS} h EVA.`
+  } else if (safe.rover_round_trip_h <= EVA_HOURS) {
+    const wb = safe.walkback_ok
+      ? `within the ${WALKBACK_HOURS} h walk-back limit (${safe.walk_back_h.toFixed(1)} h B→A)`
+      : `past the ${WALKBACK_HOURS} h walk-back limit (${safe.walk_back_h.toFixed(1)} h B→A; buddy rover required)`
+    mode = 'rover'
+    fit = `Too far to walk (${safe.walk_round_trip_h.toFixed(1)} h round trip); by rover it's ${safe.rover_round_trip_h.toFixed(1)} h (${wb}).`
+  } else {
+    mode = 'expedition'
+    fit = `Too far for one ${EVA_HOURS} h EVA even by rover (${safe.rover_round_trip_h.toFixed(1)} h). Needs a multi-sol expedition.`
+  }
+  const extraKm = (safe.distance_m - direct.distance_m) / 1000
+  let why
+  if (direct.risk === 'too steep') {
+    why = `Safest route avoids a ${direct.max_slope_deg}° cliff on the direct line (+${extraKm.toFixed(1)} km).`
+  } else if (safe.max_slope_deg < direct.max_slope_deg - 2) {
+    why = `Safest route cuts max slope from ${direct.max_slope_deg}° to ${safe.max_slope_deg}° (+${extraKm.toFixed(1)} km).`
+  } else {
+    why = 'Direct line is already gentle, so the safest route stays close to it.'
+  }
+  if (science && science.science_score > safe.science_score) {
+    const sciKm = Math.max(0, (science.distance_m - direct.distance_m) / 1000)
+    why += ` Science route boosts outcrop yield from ${safe.science_score} to ${science.science_score}/100 (+${sciKm.toFixed(1)} km vs direct, ${science.stations.length} stations).`
+  }
+  return { mode, why: `${why} ${fit}` }
+}
+
+// Exact port of backend/route.py slope_hazards
+function slopeHazards(dem, bundle, lat1, lon1, lat2, lon2, k = 6) {
+  const lon2u = lon1 + ((((lon2 - lon1 + 180) % 360) + 360) % 360 - 180)
+  const r1 = (90 - lat1) * PPD_STATIC
+  const c1 = (((lon1 % 360) + 360) % 360) * PPD_STATIC
+  const r2 = (90 - lat2) * PPD_STATIC
+  const c2 = c1 + (lon2u - lon1) * PPD_STATIC
+  const pad = Math.max(4, Math.floor(0.45 * Math.max(Math.abs(r2 - r1), Math.abs(c2 - c1))))
+  const rmin = Math.max(Math.floor(Math.min(r1, r2) - pad), 0)
+  const rmax = Math.min(Math.floor(Math.max(r1, r2) + pad) + 1, DEM_H)
+  const cmin = Math.floor(Math.min(c1, c2) - pad)
+  const cmax = Math.floor(Math.max(c1, c2) + pad) + 1
+  const step = Math.max(1, Math.ceil(Math.max(rmax - rmin, cmax - cmin) / 80))
+
+  const candidates = []
+  for (let r = rmin; r < rmax; r += step) {
+    const la = 90 - (r + 0.5) / PPD_STATIC
+    for (let c = cmin; c < cmax; c += step) {
+      const lo = (((c + 0.5) / PPD_STATIC + 180) % 360 + 360) % 360 - 180
+      const s = demSlope(dem, bundle, la, lo)
+      candidates.push({ r, c, lat: Number(la.toFixed(4)), lon: Number(lo.toFixed(4)), slope_deg: s })
+    }
+  }
+  candidates.sort((a, b) => b.slope_deg - a.slope_deg)
+  const minSep = Math.max(2 * step, Math.min(rmax - rmin, cmax - cmin) / 5)
+  const picked = []
+  for (const cand of candidates) {
+    if (cand.slope_deg < 6.0 && picked.length >= 2) break
+    if (picked.every(p => Math.hypot(cand.r - p.r, cand.c - p.c) >= minSep)) {
+      picked.push({
+        lat: cand.lat,
+        lon: cand.lon,
+        slope_deg: cand.slope_deg,
+        elevation_m: demElevation(dem, bundle, cand.lat, cand.lon),
+        risk: riskLevel(cand.slope_deg),
+        radius_km: Number(Math.max(1.8, Math.min(cand.slope_deg * 0.14, 4.5)).toFixed(2)),
+      })
+      if (picked.length === k) break
+    }
+  }
+  return picked
+}
+
+function buildDynamicRoute(dem, bundle, waypoints) {
+  const direct = chainLegs(dem, bundle, straightLine, waypoints)
+  const safe = chainLegs(dem, bundle, safestPath, waypoints)
+  const science = chainLegs(dem, bundle, sciencePath, waypoints)
+  const start = waypoints[0]
   const dest = waypoints[waypoints.length - 1]
-  const destTerrain = sampleTerrain(bundle, dest[0], dest[1])
-  const extraKm = ((safe.distance_m - direct.distance_m) / 1000).toFixed(1)
-  const sciKm = Math.max(0, (science.distance_m - direct.distance_m) / 1000).toFixed(1)
-  const mode = safe.walk_round_trip_h <= 8 ? 'walk' : safe.rover_round_trip_h <= 8 ? 'rover' : 'expedition'
+  const destTerrain = sampleTerrain(dem, bundle, dest[0], dest[1])
   return {
     direct,
     safe,
     science,
-    plan: {
-      mode,
-      why: `Safest A* route follows low-elevation MOLA basins (+${extraKm} km vs direct). Science route detours to geochemical outcrops (${science.science_score}/100 yield, +${sciKm} km).`,
-    },
-    hazards,
+    plan: evaPlan(direct, safe, science),
+    hazards: slopeHazards(dem, bundle, start[0], start[1], dest[0], dest[1]),
     water: destTerrain.water,
     geochem: destTerrain.geochem,
   }
@@ -637,7 +920,7 @@ const STATIC_ROVER_IMAGES = {
   msl: {
     rover: 'msl',
     sol: 4450,
-    count: 3,
+    count: 2,
     images: [
       {
         sol: 4450,
@@ -668,7 +951,7 @@ export async function resolveStaticApi(url) {
     const utc = u.searchParams.get('utc')
     return computeMarsTime(utc, lat, lon)
   }
-  const bundle = await loadBundle()
+  const [bundle, dem] = await Promise.all([loadBundle(), loadDem()])
   if (path === '/api/places') return bundle.places
   if (path === '/api/rovers') return bundle.rovers
   if (path === '/api/water') return bundle.water
@@ -684,7 +967,7 @@ export async function resolveStaticApi(url) {
   if (path === '/api/terrain') {
     const lat = parseFloat(u.searchParams.get('lat') || '0')
     const lon = parseFloat(u.searchParams.get('lon') || '0')
-    return sampleTerrain(bundle, lat, lon)
+    return sampleTerrain(dem, bundle, lat, lon)
   }
   if (path === '/api/route') {
     const ptsStr = u.searchParams.get('pts') || ''
@@ -696,14 +979,14 @@ export async function resolveStaticApi(url) {
       .filter(s => s.includes(','))
       .map(s => s.split(',').map(Number))
     if (waypoints.length >= 2) {
-      return buildDynamicRoute(bundle, waypoints)
+      return buildDynamicRoute(dem, bundle, waypoints)
     }
     const lat1 = parseFloat(u.searchParams.get('lat1') || 'NaN')
     const lon1 = parseFloat(u.searchParams.get('lon1') || 'NaN')
     const lat2 = parseFloat(u.searchParams.get('lat2') || 'NaN')
     const lon2 = parseFloat(u.searchParams.get('lon2') || 'NaN')
     if (Number.isFinite(lat1) && Number.isFinite(lon1) && Number.isFinite(lat2) && Number.isFinite(lon2)) {
-      return buildDynamicRoute(bundle, [[lat1, lon1], [lat2, lon2]])
+      return buildDynamicRoute(dem, bundle, [[lat1, lon1], [lat2, lon2]])
     }
   }
   throw new Error(`Unhandled static API path: ${path}`)

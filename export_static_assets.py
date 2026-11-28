@@ -57,6 +57,11 @@ bundle = {
 (api_dir / "static_bundle.json").write_text(json.dumps(bundle, separators=(",", ":")))
 print("static_bundle.json written, size:", (api_dir / "static_bundle.json").stat().st_size // 1024, "KB")
 
+# 2b. Export 4 px/deg (720x1440) real MOLA DEM binary (int16 little-endian, ~2.0 MB) for exact client-side A*
+mola_4ppd = DEM[::8, ::8][:720, :1440].astype("<i2")
+(api_dir / "mola_4ppd.bin").write_bytes(mola_4ppd.tobytes())
+print("mola_4ppd.bin written, size:", (api_dir / "mola_4ppd.bin").stat().st_size // 1024, "KB")
+
 # 3. Render z=0,1 tiles and heightmaps
 modes = ["themis", "elevation", "slope", "night_ir"] + [f"grs_{k}" for k in ELEMENTS]
 for m in modes:

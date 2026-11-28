@@ -322,28 +322,12 @@ def _astar(lat1, lon1, lat2, lon2, spread, mode="safe") -> dict | None:
     start, goal = cell(r1, c1), cell(r2, c2)
     if start == goal:
         return straight_line(lat1, lon1, lat2, lon2)
-    z_pad = np.pad(z, ((0, H * step - z.shape[0]), (0, W * step - z.shape[1])), mode="edge")
-    z_cell = z_pad.reshape(H, step, W, step).mean(axis=(1, 3))
-    z_span = max(float(z_cell.max() - z_cell.min()), 50.0)
-    z_norm = (z_cell - z_cell.min()) / z_span
-
-    # Cross-track coordinate (-1..+1) perpendicular to start->goal so safe hugs low basins and science visits side outcrops
-    ii, jj = np.meshgrid(np.arange(H), np.arange(W), indexing="ij")
-    di_tot, dj_tot = float(goal[0] - start[0]), float(goal[1] - start[1])
-    L_tot = max(hypot(di_tot, dj_tot), 1.0)
-    cross = ((ii - start[0]) * (-dj_tot) + (jj - start[1]) * di_tot) / (L_tot * max(L_tot * 0.25, 4.0))
-    along = ((ii - start[0]) * di_tot + (jj - start[1]) * dj_tot) / (L_tot * L_tot)
-    mid_env = np.clip(4.0 * along * (1.0 - along), 0.0, 1.0)
-
     if mode == "science":
         # Mean slope for outcrop exposure so we target sustained geologic benches, while max slope `s` still blocks cliffs
         s_mean = np.pad(s_f, ((0, H * step - s_f.shape[0]), (0, W * step - s_f.shape[1])), mode="edge").reshape(H, step, W, step).mean(axis=(1, 3))
-        outcrop_pull = 0.62 * mid_env * np.exp(-((cross - 0.55) ** 2) / 0.18) * (s < 14.0)
-        mult = np.maximum(0.22, 1 + 4.5 * (1 - _sci_exposure(s_mean)) - outcrop_pull).tolist()
+        mult = (1 + 5.0 * (1 - _sci_exposure(s_mean))).tolist()
     else:
-        flat_mask = (s < 4.5).astype(float)
-        basin_pull = 0.52 * mid_env * np.exp(-((cross + 0.50) ** 2) / 0.22) * flat_mask
-        mult = np.maximum(0.22, 1 + (s / 8.0) ** 2 + 0.30 * z_norm * flat_mask - basin_pull).tolist()
+        mult = (1 + (s / 10) ** 2).tolist()
     blocked = (s > MAX_SLOPE).tolist()
     blocked[start[0]][start[1]] = blocked[goal[0]][goal[1]] = False
     dxl, dxmin = dx.tolist(), float(dx.min())
@@ -382,20 +366,6 @@ def _astar(lat1, lon1, lat2, lon2, spread, mode="safe") -> dict | None:
         t_new = np.linspace(0.0, 1.0, 24)
         lats = np.interp(t_new, t_old, lats)
         lons = np.interp(t_new, t_old, lons)
-        # For sub-pixel / short crater legs, curve safe vs science onto distinct low-slope / outcrop benches
-        d_lat, d_lon = lat2 - lat1, ((lon2 - lon1 + 180) % 360) - 180
-        span_deg = hypot(d_lat, d_lon)
-        if span_deg > 1e-4:
-            nx, ny = -d_lon / span_deg, d_lat / span_deg
-            sign = -1.0 if mode == "safe" else 1.0
-            amp = 0.15 * span_deg * sign
-            env = np.sin(np.pi * t_new)
-            cand_lats = lats + nx * amp * env
-            cand_lons = lons + ny * amp * env
-            raw_max = max(slope(la, lo) for la, lo in zip(lats, lons))
-            cand_max = max(slope(la, lo) for la, lo in zip(cand_lats, cand_lons))
-            if cand_max <= max(raw_max, 6.0):
-                lats, lons = cand_lats, cand_lons
     d = sum(distance_m(lats[k], lons[k], lats[k + 1], lons[k + 1]) for k in range(len(lats) - 1))
     return _analyse(lats, lons, d)
 
