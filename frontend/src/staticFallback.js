@@ -92,29 +92,24 @@ function distM(lat1, lon1, lat2, lon2) {
 
 function sampleGeochem(bundle, lat, lon) {
   const elements = {}
-  for (const [k, meta] of Object.entries(bundle.geochem_catalog)) {
-    const z = Number(sampleGrid(bundle.geochem_grids[k], lat, lon).toFixed(3))
-    const status = z >= 0.75 ? 'enriched' : z <= -0.75 ? 'depleted' : 'nominal'
-    elements[k] = {
-      symbol: meta.symbol,
-      name: meta.name,
-      z_score: z,
-      status,
-      unit: meta.unit,
-      role: meta.role,
+  const anomalies = []
+  for (const k of Object.keys(bundle.geochem_catalog)) {
+    const z = Number(sampleGrid(bundle.geochem_grids[k], lat, lon).toFixed(2))
+    elements[k] = z
+    if (k !== 'DCI') {
+      if (z >= 1.0) anomalies.push(`${k} Enriched (+${z.toFixed(1)}σ)`)
+      else if (z <= -1.0) anomalies.push(`${k} Depleted (${z.toFixed(1)}σ)`)
     }
   }
+  const dci = elements.DCI ?? 0
   return {
-    lat: Number(lat.toFixed(4)),
-    lon: Number(lon.toFixed(4)),
-    elements,
-    province: lat > 15 ? 'Northern Lowlands' : 'Southern Highlands',
+    centroid_lat: Number(lat.toFixed(2)),
+    centroid_lon: Number(lon.toFixed(2)),
+    dichotomy: lat > 0 ? 'Northern Lowlands' : 'Southern Highlands',
     volcanic_pct: 18.0,
-    is_volcanic: false,
-    h2o_enriched: elements.H2O?.z_score >= 0.65,
-    cl_enriched: elements.Cl?.z_score >= 0.65,
-    s_enriched: elements.S?.z_score >= 0.65,
-    dci_enriched: elements.DCI?.z_score >= 0.55,
+    dci_status: dci <= -1.0 ? 'Dust Mantle (Low DCI)' : dci >= 1.0 ? 'Exposed Bedrock (High DCI)' : 'Nominal',
+    elements,
+    anomalies: anomalies.slice(0, 4),
     source: 'Mars Odyssey GRS + MGS TES DCI (Gamma_Maps_Modified, 5°×5°)',
   }
 }
