@@ -6,7 +6,7 @@ let _bundlePromise = null
 
 function loadBundle() {
   if (!_bundlePromise) {
-    _bundlePromise = fetch('./api/static_bundle.json').then(r => r.json())
+    _bundlePromise = fetch('./api/static_bundle.json?v=6').then(r => r.json())
   }
   return _bundlePromise
 }
@@ -332,12 +332,12 @@ function astarCorridor(bundle, la1, lo1, la2, lo2, mode) {
 
       let mult = 1
       if (mode === 'safe') {
-        const basinPull = 0.34 * midEnv * Math.exp(-((cross + 0.52) ** 2) / 0.2)
-        mult = Math.max(0.25, 1 + (sVal / 4.5) ** 2 + 0.65 * zNorm - basinPull)
+        const basinPull = 0.56 * midEnv * Math.exp(-((cross + 0.52) ** 2) / 0.2)
+        mult = Math.max(0.22, 1 + (sVal / 4.5) ** 2 + 0.65 * zNorm - basinPull)
       } else {
-        const outcropPull = 0.48 * midEnv * Math.exp(-((cross - 0.58) ** 2) / 0.18)
+        const outcropPull = 0.64 * midEnv * Math.exp(-((cross - 0.58) ** 2) / 0.18)
         const geoBonus = 1 / (1 + 0.35 * interest[nIdx])
-        mult = Math.max(0.25, (1 + 0.03 * sVal * sVal - outcropPull) * geoBonus)
+        mult = Math.max(0.22, (1 + 0.03 * sVal * sVal - outcropPull) * geoBonus)
       }
       const tent = gScore[cur] + baseStep * mult
       if (tent < gScore[nIdx]) {
