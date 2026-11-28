@@ -63,15 +63,14 @@ function trekLayer({ id, maxLevel, ext = 'jpg' }) {
 const _hmapCache = new Map()
 const _scaledHmapCache = new Map()
 function createMolaTerrainProvider(scale = 2.0) {
-  return new Cesium.CustomHeightmapTerrainProvider({
+  const maxZ = IS_STATIC_HOST ? 1 : 7
+  const provider = new Cesium.CustomHeightmapTerrainProvider({
     width: 33,
     height: 33,
     tilingScheme: new Cesium.GeographicTilingScheme({ ellipsoid: MARS }),
     credit: 'NASA MGS MOLA 32ppd 3D Mesh',
     callback: (x, y, level) => {
-      const maxZ = IS_STATIC_HOST ? 1 : 7
-      if (level > maxZ) return undefined
-      const z = level
+      const z = Math.min(level, maxZ)
       const sKey = `${scale}/${z}/${y}/${x}`
       const hit = _scaledHmapCache.get(sKey)
       if (hit) return hit
@@ -97,6 +96,8 @@ function createMolaTerrainProvider(scale = 2.0) {
       return p.then(scaleArr)
     },
   })
+  provider.getTileDataAvailable = (_x, _y, level) => level <= maxZ
+  return provider
 }
 
 function localTileLayer(mode, maxLevel = 8) {
@@ -849,8 +850,8 @@ export default function App() {
     scene.moon = undefined
     tuneAtmosphere(viewer)
     scene.globe.depthTestAgainstTerrain = false
-    scene.globe.tileCacheSize = 600
-    scene.globe.loadingDescendantLimit = 6
+    scene.globe.tileCacheSize = 250
+    scene.globe.loadingDescendantLimit = 4
     scene.globe.preloadAncestors = false
     scene.globe.preloadSiblings = false
     scene.globe.maximumScreenSpaceError = 3.2
@@ -859,6 +860,16 @@ export default function App() {
     scene.globe.dynamicScreenSpaceErrorFactor = 4.0
     scene.globe.baseColor = Cesium.Color.fromCssColorString('#6c311b')
     scene.screenSpaceCameraController.minimumZoomDistance = 600
+
+    const canvasEl = scene.canvas
+    const onCtxLost = e => { e.preventDefault() }
+    const onCtxRestored = () => { scene.requestRender() }
+    canvasEl.addEventListener('webglcontextlost', onCtxLost, false)
+    canvasEl.addEventListener('webglcontextrestored', onCtxRestored, false)
+    scene.renderError.addEventListener((_s, err) => {
+      console.warn('Cesium render warning recovered:', err)
+      scene.requestRender()
+    })
     viewerRef.current = viewer
     viewer.routeLayer = new Cesium.CustomDataSource('route')
     viewer.dataSources.add(viewer.routeLayer)

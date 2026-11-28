@@ -58,7 +58,7 @@ bundle = {
 print("static_bundle.json written, size:", (api_dir / "static_bundle.json").stat().st_size // 1024, "KB")
 
 # 3. Render z=0,1 tiles and heightmaps
-modes = ["elevation", "slope", "night_ir"] + [f"grs_{k}" for k in ELEMENTS]
+modes = ["themis", "elevation", "slope", "night_ir"] + [f"grs_{k}" for k in ELEMENTS]
 for m in modes:
     for z_lvl in (0, 1):
         for y in range(1 << z_lvl):
